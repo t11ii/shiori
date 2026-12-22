@@ -11,7 +11,7 @@
 //! * `is:untagged`, `is:tagged`, `is:comment`, `is:dir`, `is:file`, `is:missing`
 //! * `"quoted words"` are matched literally
 
-use crate::db::LABELS;
+use crate::db::{compose, LABELS};
 use rusqlite::types::Value;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -179,15 +179,14 @@ impl Filter {
     pub fn to_sql(&self, conds: &mut Vec<String>, args: &mut Vec<Value>) {
         for w in &self.words {
             conds.push("(f.name LIKE ? ESCAPE '\\' OR f.comment LIKE ? ESCAPE '\\')".into());
-            let p = like(w);
-            args.push(p.clone().into());
-            args.push(p.into());
+            // names are indexed composed, comments are kept as they were typed
+            args.push(like(&compose(w)).into());
+            args.push(like(w).into());
         }
         for w in &self.not_words {
             conds.push("NOT (f.name LIKE ? ESCAPE '\\' OR f.comment LIKE ? ESCAPE '\\')".into());
-            let p = like(w);
-            args.push(p.clone().into());
-            args.push(p.into());
+            args.push(like(&compose(w)).into());
+            args.push(like(w).into());
         }
         const HAS_TAG: &str = "EXISTS (SELECT 1 FROM file_tags ft JOIN tags t ON t.id = ft.tag_id WHERE ft.file_id = f.id AND t.name = ?)";
         for t in &self.tags {

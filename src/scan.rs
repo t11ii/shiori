@@ -83,7 +83,7 @@ pub fn scan_root(
             let Ok(md) = entry.metadata() else { continue };
             let path = entry.path();
             count += 1;
-            match known.remove(&name) {
+            match known.remove(&path_key(&path)) {
                 Some(k) if !k.missing && k.is_dir == md.is_dir() && same_stamp(&k, &md) => {}
                 Some(k) => {
                     if k.is_dir && !md.is_dir() {
@@ -99,8 +99,8 @@ pub fn scan_root(
             }
         }
         // indexed but no longer on disk (or now skipped)
-        for (name, k) in known {
-            removed += drop_gone(&batch, Some(k.id), &path_key(&dir.join(name)))?;
+        for (path, k) in known {
+            removed += drop_gone(&batch, Some(k.id), &path)?;
         }
         if count >= next_progress {
             next_progress = count + 2000;
@@ -118,9 +118,11 @@ pub fn scan_root(
     Ok((count, removed))
 }
 
+/// The indexed entries of a folder by path: `name` may be spelled differently
+/// from the disk (see [`crate::db::compose`]), the path never is.
 fn known_children(conn: &Connection, parent: &str) -> Result<HashMap<String, Known>> {
     let mut st = conn.prepare_cached(
-        "SELECT name, id, size, mtime, is_dir, missing FROM files WHERE parent = ?",
+        "SELECT path, id, size, mtime, is_dir, missing FROM files WHERE parent = ?",
     )?;
     let rows = st.query_map([parent], |r| {
         Ok((
