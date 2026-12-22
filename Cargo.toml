@@ -1,6 +1,6 @@
 [package]
 name = "shiori"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "Tag-based file manager for Windows and macOS"
 

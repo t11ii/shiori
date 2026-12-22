@@ -30,18 +30,22 @@ pub fn install(ctx: &egui::Context) {
 fn font_definitions(windows: bool) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     if let Some(bytes) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) {
-        add_japanese_font(&mut fonts, FontData::from_owned(bytes), windows);
+        add_japanese_font(&mut fonts, FontData::from_owned(bytes));
     }
-    #[cfg(any(windows, test))]
     if windows {
-        const PLEMOLJP: &str = "PlemolJP HS";
-        // PlemolJP v3.1.0, distributed under the SIL Open Font License.
-        let font = FontData::from_static(include_bytes!("../assets/fonts/PlemolJPHS-Regular.ttf"));
-        fonts.font_data.insert(PLEMOLJP.to_owned(), Arc::new(font));
+        // Embed the font file only in builds that use it.
+        #[cfg(any(windows, test))]
+        {
+            const PLEMOLJP: &str = "PlemolJP HS";
+            // PlemolJP v3.1.0, distributed under the SIL Open Font License.
+            let font =
+                FontData::from_static(include_bytes!("../assets/fonts/PlemolJPHS-Regular.ttf"));
+            fonts.font_data.insert(PLEMOLJP.to_owned(), Arc::new(font));
 
-        let mut family = fonts.families[&FontFamily::Proportional].clone();
-        family.insert(0, PLEMOLJP.to_owned());
-        fonts.families.insert(file_name_family(true), family);
+            let mut family = fonts.families[&FontFamily::Proportional].clone();
+            family.insert(0, PLEMOLJP.to_owned());
+            fonts.families.insert(file_name_family(true), family);
+        }
     }
     fonts
 }
@@ -60,19 +64,18 @@ pub(crate) fn file_name_style() -> egui::TextStyle {
     STYLE.clone()
 }
 
-fn add_japanese_font(fonts: &mut FontDefinitions, mut font: FontData, align_baseline: bool) {
-    if align_baseline {
-        let latin_baseline = fonts
-            .families
-            .get(&FontFamily::Proportional)
-            .and_then(|family| family.first())
-            .and_then(|name| fonts.font_data.get(name))
-            .and_then(|primary| baseline_from_line_center(primary));
-        if let (Some(latin), Some(japanese)) = (latin_baseline, baseline_from_line_center(&font)) {
-            // egui centers each fallback's full line height, including its line gap.
-            // Align the drawn baseline in proportion to the requested font size.
-            font.tweak.y_offset_factor += (latin - japanese) / font.tweak.scale;
-        }
+fn add_japanese_font(fonts: &mut FontDefinitions, mut font: FontData) {
+    let latin_baseline = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .and_then(|family| family.first())
+        .and_then(|name| fonts.font_data.get(name))
+        .and_then(|primary| baseline_from_line_center(primary));
+    if let (Some(latin), Some(japanese)) = (latin_baseline, baseline_from_line_center(&font)) {
+        // egui centers each fallback's full line height, including its line gap
+        // (half an em in Hiragino), which lifts Japanese above the Latin baseline.
+        // Align the drawn baseline in proportion to the requested font size.
+        font.tweak.y_offset_factor += (latin - japanese) / font.tweak.scale;
     }
 
     fonts.font_data.insert("jp".to_owned(), Arc::new(font));
@@ -137,6 +140,61 @@ mod tests {
         }
     }
 
+    /// Checks the font `install` really finds on this machine (Hiragino on macOS).
+    #[test]
+    fn system_japanese_font_shares_the_latin_baseline() {
+        let mut fonts = font_definitions(cfg!(windows));
+        let Some(installed) = fonts.font_data.get("jp") else {
+            return; // none of CANDIDATES exists here
+        };
+        // Without the correction, the offset is just the glyph's place in its bitmap.
+        let mut plain = installed.as_ref().clone();
+        plain.tweak = Default::default();
+        let plain_family = FontFamily::Name("plain-jp".into());
+        fonts
+            .font_data
+            .insert("plain-jp".to_owned(), Arc::new(plain));
+        fonts
+            .families
+            .insert(plain_family.clone(), vec!["plain-jp".to_owned()]);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        for scale in [1.0, 2.0] {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            ctx.run_ui(input, |ui| {
+                // tag chips, thumbnail view, list view, detail panel
+                for size in [11.0, 12.5, 13.5, 15.5] {
+                    let layout = |text: &str, family: FontFamily| {
+                        ui.painter().layout_no_wrap(
+                            text.to_owned(),
+                            FontId::new(size, family),
+                            Color32::WHITE,
+                        )
+                    };
+                    let plain = layout("創", plain_family.clone()).rows[0].glyphs[0];
+                    let mixed = layout("l創", FontFamily::Proportional);
+                    let (latin, japanese) = (mixed.rows[0].glyphs[0], mixed.rows[0].glyphs[1]);
+                    // egui snaps each glyph to whole pixels, which may cost one pixel.
+                    let px = |points: f32| (points * scale).round();
+                    let drop = px(japanese.pos.y + japanese.uv_rect.offset.y)
+                        - px(plain.uv_rect.offset.y)
+                        - px(latin.pos.y);
+                    assert!(
+                        drop.abs() <= 1.0,
+                        "{size} pt at {scale}x: Japanese sits {drop} px below the Latin baseline"
+                    );
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+    }
+
     #[test]
     fn mixed_filename_glyphs_share_a_baseline() {
         let mut fonts = FontDefinitions::default();
@@ -153,7 +211,7 @@ mod tests {
             reference_family.clone(),
             vec!["unadjusted-fallback".to_owned()],
         );
-        add_japanese_font(&mut fonts, fallback, true);
+        add_japanese_font(&mut fonts, fallback);
 
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts);
