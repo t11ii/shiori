@@ -119,6 +119,7 @@ GitHub に置くと `.github/workflows/build.yml` が Windows(x64) / macOS(Apple
 | `src/theme.rs` | 配色・余白・文字サイズと、共通の部品（サイドバー項目、タグのチップなど） |
 | `src/fonts.rs` | OS の日本語フォントの読み込み |
 | `src/tests.rs` | 結合テスト |
+| `src/app/ui_tests.rs` | 画面のテスト（クリックやキー入力を再現して、結果を確かめる） |
 | `assets/icon/` | アプリアイコン（元絵の `shiori.svg` と、そこから作る `.ico` / `.icns` / `.png`） |
 | `build.rs` | Windows の exe にアイコンを埋め込む |
 

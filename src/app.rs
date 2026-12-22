@@ -111,6 +111,16 @@ struct TagEdit {
     new: String,
 }
 
+/// The notes box. Its text is kept together with the files it was typed for,
+/// so that it is never saved to any others.
+#[derive(Default)]
+struct Note {
+    files: HashSet<i64>,
+    text: String,
+    /// The text as last loaded or saved.
+    saved: String,
+}
+
 pub struct ShioriApp {
     db: Db,
     thumbs: Thumbs,
@@ -157,8 +167,7 @@ pub struct ShioriApp {
     anchor: Option<usize>,
     scroll_to: Option<usize>,
 
-    detail_for: Option<i64>,
-    comment_buf: String,
+    note: Note,
     tag_input: String,
     rename: Option<(i64, String)>,
     profile_edit: Option<ProfileEdit>,
@@ -221,8 +230,7 @@ impl ShioriApp {
             selected: HashSet::new(),
             anchor: None,
             scroll_to: None,
-            detail_for: None,
-            comment_buf: String::new(),
+            note: Note::default(),
             tag_input: String::new(),
             rename: None,
             profile_edit: None,
@@ -431,6 +439,39 @@ impl ShioriApp {
             .iter()
             .filter(|r| self.selected.contains(&r.id))
             .collect()
+    }
+
+    /// Points the notes box at the selected files unless it already is, saving
+    /// what was typed for the ones before.
+    fn load_note(&mut self) {
+        if self.note.files == self.selected {
+            return;
+        }
+        self.save_note();
+        let text = match self.selected_rows()[..] {
+            [only] => only.comment.clone(),
+            _ => String::new(),
+        };
+        self.note = Note {
+            files: self.selected.clone(),
+            saved: text.clone(),
+            text,
+        };
+    }
+
+    /// Saves the notes box if it was edited.
+    fn save_note(&mut self) {
+        if self.note.text == self.note.saved {
+            return;
+        }
+        let ids: Vec<i64> = self.note.files.iter().copied().collect();
+        let text = self.note.text.clone();
+        let r = self.db.set_comment(&ids, &text);
+        if self.report(r).is_some() {
+            self.patch_rows(&ids, |f| f.comment = text.clone());
+            self.note.saved = text;
+            self.dirty = true;
+        }
     }
 
     fn open_row(&mut self, idx: usize) {
@@ -652,7 +693,8 @@ impl ShioriApp {
         if changed {
             self.dirty = true;
             self.sidebar_dirty = true;
-            self.detail_for = None; // reload the detail editors
+            self.save_note();
+            self.note = Note::default(); // the detail panel loads it again
         }
     }
 
@@ -672,16 +714,13 @@ impl ShioriApp {
     // ------------------------------------------------------------------ input
 
     fn handle_keys(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if ctx.egui_wants_keyboard_input() || self.rename.is_some() || self.profile_edit.is_some() {
+        if !self.list_has_keyboard(ctx) {
             return;
         }
         let ids = self.selected_ids();
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::COMMAND, Key::A) {
                 actions.push(Action::SelectAll);
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::F) {
-                // focus handled below
             }
             if !ids.is_empty() {
                 let stars = [
@@ -743,15 +782,17 @@ impl ShioriApp {
         });
     }
 
+    fn dialog_open(&self) -> bool {
+        self.rename.is_some()
+            || self.profile_edit.is_some()
+            || self.tag_edit.is_some()
+            || self.confirm_trash.is_some()
+    }
+
     /// Nothing is being edited and no menu or dialog is open, so keys belong
     /// to the file list.
     fn list_has_keyboard(&self, ctx: &egui::Context) -> bool {
-        !ctx.egui_wants_keyboard_input()
-            && self.rename.is_none()
-            && self.profile_edit.is_none()
-            && self.tag_edit.is_none()
-            && self.confirm_trash.is_none()
-            && !egui::Popup::is_any_open(ctx)
+        !ctx.egui_wants_keyboard_input() && !self.dialog_open() && !egui::Popup::is_any_open(ctx)
     }
 
     /// Typing on the file list moves into the search box: the first character
@@ -1222,7 +1263,7 @@ impl ShioriApp {
                     .margin(Margin::symmetric(10, 5)),
             );
             self.search_rect = Some(resp.rect);
-            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+            if !self.dialog_open() && ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
                 resp.request_focus();
             }
             if resp.changed() {
@@ -1699,6 +1740,7 @@ impl ShioriApp {
 
     fn detail_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let p = theme::pal(ui);
+        self.load_note();
         let sel: Vec<FileRow> = self.selected_rows().into_iter().cloned().collect();
         if sel.is_empty() {
             ui.add_space(60.0);
@@ -1724,21 +1766,6 @@ impl ShioriApp {
         let ids: Vec<i64> = sel.iter().map(|r| r.id).collect();
         let single = sel.len() == 1;
         let first = &sel[0];
-
-        // reload editors when the selection changes
-        let key = if single {
-            Some(first.id)
-        } else {
-            Some(-(ids.len() as i64))
-        };
-        if self.detail_for != key {
-            self.detail_for = key;
-            self.comment_buf = if single {
-                first.comment.clone()
-            } else {
-                String::new()
-            };
-        }
 
         let panel_h = ui.available_height();
         egui::ScrollArea::vertical()
@@ -2072,7 +2099,7 @@ impl ShioriApp {
 
                 theme::caption(ui, "NOTES");
                 let resp = ui.add(
-                    egui::TextEdit::multiline(&mut self.comment_buf)
+                    egui::TextEdit::multiline(&mut self.note.text)
                         .hint_text(if single {
                             "Write a note (saved automatically)"
                         } else {
@@ -2083,19 +2110,7 @@ impl ShioriApp {
                         .desired_width(f32::INFINITY),
                 );
                 if resp.lost_focus() {
-                    let changed = if single {
-                        self.comment_buf != first.comment
-                    } else {
-                        !self.comment_buf.is_empty()
-                    };
-                    if changed {
-                        let r = self.db.set_comment(&ids, &self.comment_buf);
-                        if self.report(r).is_some() {
-                            let c = self.comment_buf.clone();
-                            self.patch_rows(&ids, |f| f.comment = c.clone());
-                            self.dirty = true;
-                        }
-                    }
+                    self.save_note();
                 }
 
                 let manual: Vec<Profile> = self
@@ -2151,8 +2166,9 @@ impl ShioriApp {
                             .margin(Margin::symmetric(8, 5))
                             .desired_width(340.0),
                     );
-                    r.request_focus();
+                    // Enter makes the box give up the keyboard; look before taking it back.
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    r.request_focus();
                     ui.add_space(6.0);
                     theme::button_row(ui, |ui| {
                         if theme::primary_button(ui, "Rename").clicked() || enter {
@@ -2615,6 +2631,11 @@ impl eframe::App for ShioriApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "shiori-settings", &self.settings);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The notes box saves when it loses the keyboard; quitting does not take it away.
+        self.save_note();
+    }
 }
 
 impl ShioriApp {
@@ -2640,12 +2661,8 @@ impl ShioriApp {
     /// it this frame, or hides it. A native view draws on top of everything
     /// egui paints, so it steps aside for menus, dialogs and drags.
     fn show_html(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let covered = self.rename.is_some()
-            || self.profile_edit.is_some()
-            || self.tag_edit.is_some()
-            || self.confirm_trash.is_some()
-            || ctx.any_popup_open()
-            || egui::DragAndDrop::has_any_payload(ctx);
+        let covered =
+            self.dialog_open() || ctx.any_popup_open() || egui::DragAndDrop::has_any_payload(ctx);
         let ppp = ctx.pixels_per_point();
         let window = ctx.content_rect().size() * ppp;
         let want = self.html_want.take().map(|(path, r)| {
@@ -2863,6 +2880,9 @@ fn reveal(path: &str) {
         let _ = open::that_detached(dir);
     }
 }
+
+#[cfg(test)]
+mod ui_tests;
 
 #[cfg(test)]
 mod startup_tests {
