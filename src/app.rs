@@ -1468,15 +1468,13 @@ impl ShioriApp {
                         } else {
                             p.text_strong
                         };
-                        let mut name = RichText::new(&f.name)
+                        let name = RichText::new(&f.name)
                             .text_style(crate::fonts::file_name_style())
                             .color(color);
-                        if f.missing && !cfg!(windows) {
-                            name = name.strikethrough();
-                        }
                         let label = ui.add(egui::Label::new(name).truncate().selectable(false));
-                        if f.missing && cfg!(windows) {
-                            // Keep the strike centered across glyphs with different font offsets.
+                        if f.missing {
+                            // RichText::strikethrough ignores the baseline correction in
+                            // fonts.rs, so its line would jump between Latin and Japanese.
                             ui.painter().hline(
                                 label.rect.x_range(),
                                 label.rect.center().y,
