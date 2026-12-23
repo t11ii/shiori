@@ -366,3 +366,28 @@ fn moving_files_to_the_trash_asks_first() {
     });
     assert_eq!(w.notes(), ["b.txt: "]);
 }
+
+#[test]
+fn deleting_a_virtual_folder_asks_first() {
+    let mut w = Window::open(&["a.txt", "b.txt"]);
+    let ids: Vec<i64> = w.app.rows.iter().map(|r| r.id).collect();
+    let taxes = w.app.db.create_profile("Taxes", None).unwrap();
+    w.app.db.add_to_profile(taxes, &ids).unwrap();
+    w.app.db.create_profile("Best", Some("star:5")).unwrap();
+    w.app.sidebar_dirty = true;
+    w.settle();
+
+    w.choose("Taxes", "Delete");
+    assert!(w.shows("Delete the virtual folder \"Taxes\"?"));
+    assert!(w.shows("Its list of 2 item(s) is removed."));
+    w.press(Key::Escape, Modifiers::NONE);
+    w.choose("Best", "Delete");
+    assert!(w.shows("Its search is removed."));
+    w.press(Key::Escape, Modifiers::NONE);
+
+    w.remove("Taxes", "Delete", "Delete Virtual Folder", |w| {
+        w.app.profiles.iter().any(|p| p.0.name == "Taxes")
+    });
+    assert!(w.shows("Best"));
+    assert_eq!(w.app.rows.len(), 2);
+}

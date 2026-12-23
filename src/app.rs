@@ -97,6 +97,7 @@ enum Action {
     RemoveRoot(String),
     AddRoot,
     EditProfile(Option<i64>, bool),
+    AskDeleteProfile(i64),
     DeleteProfile(i64),
     RenameTag(String),
     AskDeleteTag(String),
@@ -703,6 +704,22 @@ impl ShioriApp {
                     },
                 );
             }
+            Action::AskDeleteProfile(id) => {
+                changed = false;
+                if let Some((p, n)) = self.profiles.iter().find(|p| p.0.id == id) {
+                    let lost = match &p.query {
+                        Some(_) => "Its search".to_owned(),
+                        None if *n >= 0 => format!("Its list of {n} item(s)"),
+                        None => "Its list of items".to_owned(), // not counted yet
+                    };
+                    self.confirm = Some(Confirm {
+                        title: "Delete Virtual Folder",
+                        question: format!("Delete the virtual folder \"{}\"?", p.name),
+                        details: format!("{lost} is removed. {FILES_UNTOUCHED}"),
+                        then: Action::DeleteProfile(id),
+                    });
+                }
+            }
             Action::DeleteProfile(id) => {
                 let r = self.db.delete_profile(id);
                 self.report(r);
@@ -1058,8 +1075,8 @@ impl ShioriApp {
                             actions.push(Action::EditProfile(Some(prof.id), false));
                             ui.close();
                         }
-                        if ui.button("Delete").clicked() {
-                            actions.push(Action::DeleteProfile(prof.id));
+                        if ui.button("Delete…").clicked() {
+                            actions.push(Action::AskDeleteProfile(prof.id));
                             ui.close();
                         }
                     });
