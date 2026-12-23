@@ -1,10 +1,11 @@
 //! Integration tests for indexing, metadata and search.
 
-use crate::db::{path_key, Db, Scope, SortKey};
+use crate::db::{compose, path_key, Db, Scope, SortKey};
 use crate::query::Filter;
 use crate::scan::scan_root;
 use std::fs;
 use std::path::Path;
+use unicode_normalization::UnicodeNormalization;
 
 fn setup() -> (tempfile::TempDir, tempfile::TempDir, Db, String) {
     let data = tempfile::tempdir().unwrap();
@@ -343,4 +344,121 @@ fn unreadable_root_leaves_the_index_alone() {
     assert_eq!(names(&db, &Scope::All, ""), before);
     assert!(names(&db, &Scope::All, "is:missing").is_empty());
     fs::rename(&moved, files.path()).unwrap();
+}
+
+/// The way Mac apps spell a name on disk: が as か followed by a combining ゛.
+fn on_disk(name: &str) -> String {
+    let s: String = name.nfd().collect();
+    assert_ne!(s, name);
+    s
+}
+
+#[test]
+fn compose_joins_split_characters_and_nothing_else() {
+    for name in ["がんばるプラン.txt", "ヴ", "Café.pdf", "Việt", "한글"] {
+        assert_eq!(compose(&on_disk(name)), name);
+        assert_eq!(compose(name), name);
+    }
+    // characters of their own, which full normalisation would replace
+    for name in [
+        "塚\u{FA10}福\u{FA1B}.txt",
+        "10\u{2126}",
+        "か゛",
+        "plain.txt",
+        "",
+    ] {
+        assert_eq!(compose(name), name);
+    }
+}
+
+#[test]
+fn names_split_by_the_mac_are_found_and_sorted_like_typed_ones() {
+    let (_d, files, db, root) = setup();
+    let folder = files.path().join(on_disk("プロジェクト"));
+    fs::create_dir(&folder).unwrap();
+    for name in [
+        &on_disk("がんばる.txt"),
+        "がんばる2.txt",
+        "か行.txt",
+        "きれい.txt",
+    ] {
+        fs::write(folder.join(name), b"x").unwrap();
+    }
+    scan_root(&db.path, &root, None).unwrap();
+
+    let found = vec!["がんばる.txt", "がんばる2.txt"];
+    assert_eq!(names(&db, &Scope::All, "がんばる"), found);
+    assert_eq!(names(&db, &Scope::All, &on_disk("がんばる")), found); // pasted
+    assert_eq!(
+        names(&db, &Scope::All, "プロジェクト"),
+        vec!["プロジェクト"]
+    );
+    assert!(!names(&db, &Scope::All, "-が").contains(&"がんばる.txt".to_string()));
+    let listed: Vec<String> = db
+        .search(
+            &Scope::Folder {
+                path: path_key(&folder),
+                recursive: false,
+            },
+            &Filter::default(),
+            SortKey::Name,
+            false,
+            10,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(
+        listed,
+        vec!["か行.txt", "がんばる.txt", "がんばる2.txt", "きれい.txt"]
+    );
+
+    // the path keeps the spelling of the disk, so rescans recognise the file
+    let id = id_of(&db, "がんばる.txt");
+    db.add_tag(&[id], "大事").unwrap();
+    let before = db.file(id).unwrap().unwrap();
+    assert_eq!(before.path, path_key(&folder.join(on_disk("がんばる.txt"))));
+    assert_eq!(scan_root(&db.path, &root, None).unwrap().1, 0);
+    assert_eq!(db.file(id).unwrap().unwrap(), before);
+
+    // keeping the name is no change, not a clash with the file itself
+    db.rename(id, "がんばる.txt").unwrap();
+    let renamed = db.rename(id, "がんばった.txt").unwrap();
+    assert!(Path::new(&renamed).exists());
+    assert_eq!(names(&db, &Scope::All, "#大事"), vec!["がんばった.txt"]);
+
+    // and a deleted folder takes its files along
+    fs::remove_dir_all(&folder).unwrap();
+    scan_root(&db.path, &root, None).unwrap();
+    assert_eq!(
+        names(&db, &Scope::All, "is:missing"),
+        vec!["がんばった.txt"]
+    );
+    assert_eq!(names(&db, &Scope::All, "きれい"), Vec::<String>::new());
+}
+
+#[test]
+fn names_indexed_by_older_versions_are_composed_once() {
+    let (data, _files, db, _root) = setup();
+    let id = id_of(&db, "report.pdf");
+    let as_before = |db: &Db| {
+        db.conn
+            .execute(
+                "UPDATE files SET name = ? WHERE id = ?",
+                rusqlite::params![on_disk("ガイド.pdf"), id],
+            )
+            .unwrap();
+    };
+    as_before(&db);
+    db.conn.pragma_update(None, "user_version", 0).unwrap();
+    assert!(names(&db, &Scope::All, "ガイド").is_empty());
+    drop(db);
+    let db = Db::open_in(data.path()).unwrap();
+    assert_eq!(names(&db, &Scope::All, "ガイド"), vec!["ガイド.pdf"]);
+    // already done: opening again does not go through every name
+    as_before(&db);
+    drop(db);
+    let db = Db::open_in(data.path()).unwrap();
+    assert!(names(&db, &Scope::All, "ガイド").is_empty());
 }

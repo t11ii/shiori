@@ -123,6 +123,28 @@ pub fn path_key(p: &Path) -> String {
     }
 }
 
+/// Joins characters that were stored in two parts, so that names match typed
+/// text: Mac apps save が in file names as か followed by a combining ゛.
+/// (Full NFC would also replace characters that were stored whole, such as
+/// U+FA10, a variant of 塚, by U+585A.)
+pub fn compose(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let last = out.chars().next_back();
+        match last.and_then(|last| unicode_normalization::char::compose(last, c)) {
+            Some(joined) => {
+                out.pop();
+                out.push(joined);
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// Returns `[lo, hi)` bounds that select every path strictly below `dir` using the path index.
 pub fn subtree_range(dir: &str) -> (String, String) {
     let mut lo = dir.to_string();
@@ -148,6 +170,35 @@ pub fn open_conn(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
+}
+
+/// Versions up to 0.2.5 indexed names just as the disk spells them. Composes
+/// those once; `user_version` records that it is done.
+fn compose_indexed_names(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > 0 {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut changed: Vec<(i64, String)> = Vec::new();
+    {
+        let mut st = tx.prepare("SELECT id, name FROM files")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let name: String = r.get(1)?;
+            let composed = compose(&name);
+            if composed != name {
+                changed.push((r.get(0)?, composed));
+            }
+        }
+    }
+    for (id, name) in changed {
+        tx.prepare_cached("UPDATE files SET name = ? WHERE id = ?")?
+            .execute(params![name, id])?;
+    }
+    tx.pragma_update(None, "user_version", 1)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Build the sort index from a background connection after opening the window.
@@ -192,6 +243,8 @@ impl Db {
         }
         let conn = open_conn(path)?;
         conn.execute_batch(SCHEMA)?;
+        // Not worth failing for (another window may be writing): the next start tries again.
+        let _ = compose_indexed_names(&conn);
         Ok(Self {
             conn,
             path: path.to_path_buf(),
@@ -600,13 +653,16 @@ impl Db {
         // when a background scan is creating the folder sort index.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let f = self.file(id)?.context("file not found")?;
+        if new_name == f.name {
+            return Ok(f.path);
+        }
         let old = PathBuf::from(&f.path);
         let new = old.with_file_name(new_name);
         anyhow::ensure!(!new.exists(), "a file with that name already exists");
         let new_key = path_key(&new);
         tx.execute(
             "UPDATE files SET path = ?, name = ?, ext = ? WHERE id = ?",
-            params![new_key, new_name, ext_of(&new), id],
+            params![new_key, compose(new_name), ext_of(&new), id],
         )?;
         if f.is_dir {
             move_subtree(&tx, &f.path, &new_key)?;
@@ -680,7 +736,7 @@ pub fn upsert_meta(conn: &Connection, p: &Path, md: &std::fs::Metadata) -> Resul
     let parent = p.parent().map(path_key).unwrap_or_default();
     let name = p
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
+        .map(|n| compose(&n.to_string_lossy()))
         .unwrap_or_else(|| key.clone());
     let mtime = md
         .modified()
