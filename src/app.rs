@@ -19,6 +19,8 @@ const RESULT_LIMIT: usize = 50_000;
 const STARTUP_RESULT_LIMIT: usize = 128;
 /// How long typing must pause before the list is searched again.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Said when something is about to be removed from Shiori only.
+const FILES_UNTOUCHED: &str = "This cannot be undone.\nThe files themselves are not touched.";
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ViewMode {
@@ -80,6 +82,8 @@ enum Action {
     CopyPath(String),
     StartRename(i64),
     AskTrash(Vec<i64>),
+    Trash(Vec<i64>),
+    AskForget(Vec<i64>),
     Forget(Vec<i64>),
     AddToProfile(i64, Vec<i64>),
     RemoveFromProfile(i64, Vec<i64>),
@@ -93,10 +97,22 @@ enum Action {
     RemoveRoot(String),
     AddRoot,
     EditProfile(Option<i64>, bool),
+    AskDeleteProfile(i64),
     DeleteProfile(i64),
     RenameTag(String),
+    AskDeleteTag(String),
     DeleteTag(String),
     SelectAll,
+}
+
+/// Something that cannot be undone, on screen until the user decides.
+struct Confirm {
+    /// What it is called, in the title and on the button.
+    title: &'static str,
+    question: String,
+    /// What is lost and what is not.
+    details: String,
+    then: Action,
 }
 
 struct ProfileEdit {
@@ -172,7 +188,7 @@ pub struct ShioriApp {
     rename: Option<(i64, String)>,
     profile_edit: Option<ProfileEdit>,
     tag_edit: Option<TagEdit>,
-    confirm_trash: Option<Vec<i64>>,
+    confirm: Option<Confirm>,
     toast: Option<(String, Instant)>,
 
     htmlview: HtmlView,
@@ -235,7 +251,7 @@ impl ShioriApp {
             rename: None,
             profile_edit: None,
             tag_edit: None,
-            confirm_trash: None,
+            confirm: None,
             toast: None,
             htmlview: HtmlView::new(web_data),
             dragout: DragOut::default(),
@@ -544,8 +560,37 @@ impl ShioriApp {
             Action::AskTrash(ids) => {
                 changed = false;
                 if !ids.is_empty() {
-                    self.confirm_trash = Some(ids);
+                    self.confirm = Some(Confirm {
+                        title: "Move to Trash",
+                        question: format!("Move {} item(s) to the Trash?", ids.len()),
+                        details: "Their tags, ratings, labels and notes are removed too.".into(),
+                        then: Action::Trash(ids),
+                    });
                 }
+            }
+            Action::Trash(ids) => {
+                let r = self.db.trash(&ids);
+                if self.report(r).is_some() {
+                    self.notify(format!("Moved {} item(s) to the Trash", ids.len()));
+                }
+            }
+            Action::AskForget(ids) => {
+                changed = false;
+                let chosen: HashSet<i64> = ids.iter().copied().collect();
+                let folder = |r: &FileRow| r.is_dir && chosen.contains(&r.id);
+                let inside = if self.rows.iter().any(folder) {
+                    ", and so are those of everything inside the folders"
+                } else {
+                    ""
+                };
+                self.confirm = Some(Confirm {
+                    title: "Remove from Shiori",
+                    question: format!("Remove {} item(s) from Shiori?", ids.len()),
+                    details: format!(
+                        "Their tags, ratings, labels and notes are removed too{inside}. {FILES_UNTOUCHED}"
+                    ),
+                    then: Action::Forget(ids),
+                });
             }
             Action::Forget(ids) => {
                 let r = self.db.forget_ids(&ids);
@@ -659,6 +704,22 @@ impl ShioriApp {
                     },
                 );
             }
+            Action::AskDeleteProfile(id) => {
+                changed = false;
+                if let Some((p, n)) = self.profiles.iter().find(|p| p.0.id == id) {
+                    let lost = match &p.query {
+                        Some(_) => "Its search".to_owned(),
+                        None if *n >= 0 => format!("Its list of {n} item(s)"),
+                        None => "Its list of items".to_owned(), // not counted yet
+                    };
+                    self.confirm = Some(Confirm {
+                        title: "Delete Virtual Folder",
+                        question: format!("Delete the virtual folder \"{}\"?", p.name),
+                        details: format!("{lost} is removed. {FILES_UNTOUCHED}"),
+                        then: Action::DeleteProfile(id),
+                    });
+                }
+            }
             Action::DeleteProfile(id) => {
                 let r = self.db.delete_profile(id);
                 self.report(r);
@@ -671,6 +732,19 @@ impl ShioriApp {
                 self.tag_edit = Some(TagEdit {
                     new: t.clone(),
                     old: t,
+                });
+            }
+            Action::AskDeleteTag(t) => {
+                changed = false;
+                let from = match self.tags.iter().find(|(name, _)| *name == t) {
+                    Some((_, n)) if *n >= 0 => format!("{n} item(s)"),
+                    _ => "every item that has it".to_owned(), // not counted yet
+                };
+                self.confirm = Some(Confirm {
+                    title: "Delete Tag",
+                    question: format!("Delete the tag \"{t}\"?"),
+                    details: format!("It is removed from {from}. {FILES_UNTOUCHED}"),
+                    then: Action::DeleteTag(t),
                 });
             }
             Action::DeleteTag(t) => {
@@ -786,7 +860,7 @@ impl ShioriApp {
         self.rename.is_some()
             || self.profile_edit.is_some()
             || self.tag_edit.is_some()
-            || self.confirm_trash.is_some()
+            || self.confirm.is_some()
     }
 
     /// Nothing is being edited and no menu or dialog is open, so keys belong
@@ -1001,8 +1075,8 @@ impl ShioriApp {
                             actions.push(Action::EditProfile(Some(prof.id), false));
                             ui.close();
                         }
-                        if ui.button("Delete").clicked() {
-                            actions.push(Action::DeleteProfile(prof.id));
+                        if ui.button("Delete…").clicked() {
+                            actions.push(Action::AskDeleteProfile(prof.id));
                             ui.close();
                         }
                     });
@@ -1058,8 +1132,8 @@ impl ShioriApp {
                             actions.push(Action::RenameTag(t.clone()));
                             ui.close();
                         }
-                        if ui.button("Delete Tag").clicked() {
-                            actions.push(Action::DeleteTag(t.clone()));
+                        if ui.button("Delete Tag…").clicked() {
+                            actions.push(Action::AskDeleteTag(t.clone()));
                             ui.close();
                         }
                     });
@@ -1410,10 +1484,10 @@ impl ShioriApp {
             ui.close();
         }
         if ui
-            .button("Remove from Shiori (keep file on disk)")
+            .button("Remove from Shiori… (keep file on disk)")
             .clicked()
         {
-            actions.push(Action::Forget(ids.to_vec()));
+            actions.push(Action::AskForget(ids.to_vec()));
             ui.close();
         }
     }
@@ -2187,39 +2261,34 @@ impl ShioriApp {
             }
         }
 
-        // trash confirm
-        if let Some(ids) = self.confirm_trash.take() {
+        // confirm what cannot be undone
+        if let Some(confirm) = self.confirm.take() {
             let mut keep = true;
-            egui::Window::new("Move to Trash")
+            let mut agreed = false;
+            egui::Window::new(confirm.title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(format!("Move {} item(s) to the Trash?", ids.len()));
+                    ui.label(&confirm.question);
                     ui.label(
-                        RichText::new("Their tags, ratings and notes in Shiori are removed too.")
+                        RichText::new(&confirm.details)
                             .size(12.0)
                             .color(theme::pal(ui).text_weak),
                     );
                     ui.add_space(8.0);
                     theme::button_row(ui, |ui| {
-                        if theme::danger_button(ui, "Move to Trash").clicked() {
-                            let r = self.db.trash(&ids);
-                            if self.report(r).is_some() {
-                                self.notify(format!("Moved {} item(s) to the Trash", ids.len()));
-                            }
-                            self.dirty = true;
-                            self.sidebar_dirty = true;
-                            keep = false;
-                        }
+                        agreed = theme::danger_button(ui, confirm.title).clicked();
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
                     });
                 });
-            if keep {
-                self.confirm_trash = Some(ids);
+            if agreed {
+                actions.push(confirm.then);
+            } else if keep {
+                self.confirm = Some(confirm);
             }
         }
 
